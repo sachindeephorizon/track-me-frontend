@@ -347,12 +347,26 @@ export default function TrackingScreen({ user, onLogout }: TrackingScreenProps) 
   // ── STOP TRACKING ──
   const stopTracking = async (): Promise<void> => {
     setIsTracking(false);
-    await SecureStore.deleteItemAsync(TRACKING_ACTIVE_KEY);
-    setServerStatus('Stopped');
-
     pingLoopActiveRef.current = false;
-    addLog('info', `Tracking stopped. Pings: ${pingCountRef.current}`);
 
+    if (subRef.current) {
+      subRef.current.remove();
+      subRef.current = null;
+    }
+
+    // 1. Stop the OS background task FIRST — critical so the OS unregisters
+    //    the task even if the app is killed immediately after.
+    const running = await Location.hasStartedLocationUpdatesAsync(BACKGROUND_TASK);
+    if (running) await Location.stopLocationUpdatesAsync(BACKGROUND_TASK);
+
+    // 2. Clear storage so any in-flight background task invocation bails out
+    //    via the `if (!userId) return` guard in backgroundLocation.ts.
+    await SecureStore.deleteItemAsync(STORAGE_KEY);
+    await SecureStore.deleteItemAsync(TRACKING_ACTIVE_KEY);
+    await SecureStore.deleteItemAsync(APP_STATE_KEY);
+
+    // 3. Reset in-memory state.
+    resetBackgroundState();
     stationaryCountRef.current = 0;
     justRestartedGpsRef.current = false;
     backgroundSinceRef.current = null;
@@ -360,19 +374,12 @@ export default function TrackingScreen({ user, onLogout }: TrackingScreenProps) 
     lastStationaryPingRef.current = 0;
     restartingGpsRef.current = false;
 
-    if (subRef.current) {
-      subRef.current.remove();
-      subRef.current = null;
-    }
-
+    // 4. Notify backend last — safe if app gets killed here, tracking is
+    //    already stopped on-device.
     await sendStop(userId);
 
-    const running = await Location.hasStartedLocationUpdatesAsync(BACKGROUND_TASK);
-    if (running) await Location.stopLocationUpdatesAsync(BACKGROUND_TASK);
-    await SecureStore.deleteItemAsync(STORAGE_KEY);
-    await SecureStore.deleteItemAsync(APP_STATE_KEY);
-
-    resetBackgroundState();
+    setServerStatus('Stopped');
+    addLog('info', `Tracking stopped. Pings: ${pingCountRef.current}`);
   };
 
   // ── INITIAL LOCATION + AUTO-RESUME ──

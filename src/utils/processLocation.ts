@@ -71,7 +71,6 @@ export const processLocation = (
 
   if (prev) {
     const timeDiff = ts - prev.timestamp;
-    if (!timeDiff || timeDiff < GPS.MIN_TIME_MS) return null;
 
     const dt = timeDiff / 1000;
     const distance = getDistance(prev, point);

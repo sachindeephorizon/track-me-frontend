@@ -33,7 +33,7 @@ TaskManager.defineTask(
       const locations = data.locations ?? [];
 
       // Skip if no user, no location, or foreground is already handling it
-      if (!userId || locations.length === 0 || appState === 'foreground') return;
+      if (!userId || locations.length === 0) return;
 
       for (const loc of locations) {
         if (bgPrev) {
