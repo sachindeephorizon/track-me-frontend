@@ -18,10 +18,13 @@ import * as IntentLauncher from 'expo-intent-launcher';
 import { WebView } from 'react-native-webview';
 
 import { BACKGROUND_TASK, GPS, STORAGE_KEY } from '../config/constants';
+import { KalmanFilter2D } from '../utils/KalmanFilter2D';
+import { processLocation, SlidingWindow } from '../utils/processLocation';
 import { sendPing, sendStop, fetchSessionDistance } from '../api/location';
+import { resetBackgroundState } from '../tasks/backgroundLocation';
 import MiniMap from '../components/MiniMap';
 import Row from '../components/Row';
-import type { LatLng, LogEntry, RawPing, User } from '../types';
+import type { LatLng, LogEntry, ProcessedLocation, PrevLocation, User } from '../types';
 
 interface TrackingScreenProps {
   user: User;
@@ -33,6 +36,11 @@ const APP_STATE_KEY = 'tracking_app_state';
 const STATIONARY_PING_COOLDOWN = 30_000;
 const PING_INTERVAL_MS = 5000;
 const MAX_LOGS = 50;
+const STATIONARY_SWITCH_THRESHOLD = 4;
+
+// If screen was off for longer than this, reset frontend GPS state
+// so the first point after resume is always accepted cleanly.
+const GAP_RESET_MS = 60_000; // 60 seconds
 
 export default function TrackingScreen({ user, onLogout }: TrackingScreenProps) {
   const userId = user.name || user.email || String(user.id);
@@ -48,20 +56,21 @@ export default function TrackingScreen({ user, onLogout }: TrackingScreenProps) 
   const [refreshing, setRefreshing] = useState(false);
   const logScrollRef = useRef<ScrollView>(null);
 
-  // No more local Kalman / prev / sliding window — all smoothing happens
-  // server-side. The frontend just buffers the latest RAW GPS reading
-  // and forwards it; the backend response gives us back the smoothed
-  // location which we then render.
+  const prevRef = useRef<PrevLocation | null>(null);
   const subRef = useRef<Location.LocationSubscription | null>(null);
+  const kalmanRef = useRef(new KalmanFilter2D());
+  const windowRef = useRef(new SlidingWindow());
   const mapRef = useRef<WebView>(null);
-  const latestRawRef = useRef<RawPing | null>(null);
+  const latestPingRef = useRef<ProcessedLocation | null>(null);
   const lastStationaryPingRef = useRef(0);
-  const lastMovingRef = useRef(true);
+  const currentGpsIntervalRef = useRef(GPS.GPS_INTERVAL_MOVING);
+  const restartingGpsRef = useRef(false);
   const pingLoopActiveRef = useRef(false);
   const pingCountRef = useRef(0);
+  const stationaryCountRef = useRef(0);
+  const justRestartedGpsRef = useRef(false);
 
-  // Track when screen went to background — purely informational now,
-  // no GPS state to reset on resume.
+  // Track when screen went to background to detect long gaps
   const backgroundSinceRef = useRef<number | null>(null);
 
   // ── IN-APP LOGGER ──
@@ -90,7 +99,17 @@ export default function TrackingScreen({ user, onLogout }: TrackingScreenProps) 
         const bgSince = backgroundSinceRef.current;
         const gapMs = bgSince ? Date.now() - bgSince : 0;
         backgroundSinceRef.current = null;
-        addLog('info', `AppState → active (gap=${(gapMs / 1000).toFixed(0)}s)`);
+
+        if (gapMs > GAP_RESET_MS) {
+          addLog('info', `AppState → active (gap=${(gapMs / 1000).toFixed(0)}s) — resetting GPS state`);
+          prevRef.current = null;
+          kalmanRef.current.reset();
+          windowRef.current.reset();
+          stationaryCountRef.current = 0;
+          justRestartedGpsRef.current = false;
+        } else {
+          addLog('info', `AppState → active (gap=${(gapMs / 1000).toFixed(0)}s)`);
+        }
       } else {
         backgroundSinceRef.current = Date.now();
         addLog('info', `AppState → ${state}`);
@@ -133,22 +152,18 @@ export default function TrackingScreen({ user, onLogout }: TrackingScreenProps) 
   };
 
   // ── SEQUENTIAL PING LOOP ──
-  // Forwards the latest RAW GPS reading to the backend every PING_INTERVAL_MS.
-  // The backend runs Kalman/filtering/gap-detection and returns the smoothed
-  // location which we use to drive the UI (map / speed / accuracy / status).
   const runPingLoop = useCallback(async (userIdArg: string) => {
     pingLoopActiveRef.current = true;
     pingCountRef.current = 0;
     addLog('info', `Ping loop started for: ${userIdArg}`);
 
     while (pingLoopActiveRef.current) {
-      const raw = latestRawRef.current;
+      const r = latestPingRef.current;
 
-      if (raw) {
-        // If the previous backend response said we're stationary, throttle
-        // to one ping per STATIONARY_PING_COOLDOWN to save bandwidth.
+      if (r) {
         let shouldSend = true;
-        if (!lastMovingRef.current) {
+
+        if (!r.moving) {
           const now = Date.now();
           if (now - lastStationaryPingRef.current < STATIONARY_PING_COOLDOWN) {
             shouldSend = false;
@@ -158,35 +173,25 @@ export default function TrackingScreen({ user, onLogout }: TrackingScreenProps) 
         }
 
         if (shouldSend) {
-          latestRawRef.current = null;
+          latestPingRef.current = null;
           pingCountRef.current += 1;
           const pingNum = pingCountRef.current;
           const appState = AppState.currentState;
 
-          const result = await sendPing(userIdArg, raw);
+          const result = await sendPing(userIdArg, r);
 
           if (result.status === 'synced') {
             setServerStatus('Synced');
-            const s = result.smoothed;
-            if (s) {
-              lastMovingRef.current = s.moving;
-              if (AppState.currentState === 'active') {
-                setLocation({ latitude: s.latitude, longitude: s.longitude });
-                updateMap(s.latitude, s.longitude);
-                setSpeed(s.speed);
-                setGpsAcc(s.accuracy);
-              }
-            }
           } else if (result.status === 'filtered') {
             addLog('info', `#${pingNum} filtered by backend`);
           } else if (result.status === 'rate_limited') {
             addLog('warn', `#${pingNum} rate limited`);
           } else if (result.status === 'server_error') {
             setServerStatus('Server Error');
-            addLog('error', `#${pingNum} SERVER ERROR | appState=${appState}`);
+            addLog('error', `#${pingNum} SERVER ERROR | appState=${appState} | moving=${r.moving}`);
           } else if (result.status === 'offline') {
             setServerStatus('Offline');
-            addLog('error', `#${pingNum} OFFLINE | appState=${appState} | acc=${raw.accuracy?.toFixed(0)}m | ts=${new Date(raw.timestamp).toLocaleTimeString()}`);
+            addLog('error', `#${pingNum} OFFLINE | appState=${appState} | moving=${r.moving} | acc=${r.accuracy?.toFixed(0)}m | ts=${new Date(r.timestamp).toLocaleTimeString()}`);
           } else {
             setServerStatus('Error');
             addLog('error', `#${pingNum} UNKNOWN status=${result.status} | appState=${appState}`);
@@ -216,10 +221,15 @@ export default function TrackingScreen({ user, onLogout }: TrackingScreenProps) 
     setTotalDist(0);
     setServerStatus('--');
     lastStationaryPingRef.current = 0;
-    lastMovingRef.current = true;
-    latestRawRef.current = null;
-    backgroundSinceRef.current = null;
     setDebugLogs([]);
+
+    kalmanRef.current.reset();
+    windowRef.current.reset();
+    prevRef.current = null;
+    restartingGpsRef.current = false;
+    stationaryCountRef.current = 0;
+    justRestartedGpsRef.current = false;
+    backgroundSinceRef.current = null;
 
     // Clear polyline trail on map
     mapRef.current?.postMessage(JSON.stringify({ t: 'clear' }));
@@ -227,22 +237,85 @@ export default function TrackingScreen({ user, onLogout }: TrackingScreenProps) 
     addLog('info', 'Tracking started');
 
     // ── GPS CALLBACK ──
-    // Just buffers the latest raw OS reading. No filtering, no Kalman,
-    // no stationary detection — the backend handles all of that and
-    // returns the smoothed location in the /ping response (consumed
-    // by runPingLoop above).
     const onGpsUpdate = (loc: Location.LocationObject): void => {
-      const { latitude, longitude, accuracy } = loc.coords;
-      if (typeof latitude !== 'number' || typeof longitude !== 'number') return;
+      if (justRestartedGpsRef.current) {
+        justRestartedGpsRef.current = false;
+        prevRef.current = null;
+        kalmanRef.current.reset();
+        windowRef.current.reset();
+      }
 
-      latestRawRef.current = {
-        lat: latitude,
-        lng: longitude,
-        accuracy: typeof accuracy === 'number' ? accuracy : null,
-        timestamp: loc.timestamp,
+      const r = processLocation(
+        loc,
+        prevRef.current,
+        kalmanRef.current,
+        false,
+        windowRef.current,
+      );
+
+      if (!r) {
+        addLog('warn', `GPS filtered | acc=${loc.coords.accuracy?.toFixed(1)}m`);
+        return;
+      }
+
+      prevRef.current = {
+        latitude: r.latitude,
+        longitude: r.longitude,
+        timestamp: r.timestamp,
       };
+
+      if (AppState.currentState === 'active') {
+        setLocation({ latitude: r.latitude, longitude: r.longitude });
+        updateMap(r.latitude, r.longitude);
+        setSpeed(r.speed);
+        setGpsAcc(r.accuracy);
+      }
+
+      latestPingRef.current = r;
+
+      // Hysteresis — don't switch interval until 4 consecutive stationary readings
+      if (r.moving) {
+        stationaryCountRef.current = 0;
+      } else {
+        stationaryCountRef.current += 1;
+      }
+
+      const desiredInterval =
+        stationaryCountRef.current >= STATIONARY_SWITCH_THRESHOLD
+          ? GPS.GPS_INTERVAL_STATIONARY
+          : GPS.GPS_INTERVAL_MOVING;
+
+      if (
+        desiredInterval !== currentGpsIntervalRef.current &&
+        !restartingGpsRef.current
+      ) {
+        restartingGpsRef.current = true;
+        currentGpsIntervalRef.current = desiredInterval;
+        const oldSub = subRef.current;
+        addLog('info', `GPS interval → ${desiredInterval}ms (streak=${stationaryCountRef.current})`);
+
+        Location.watchPositionAsync(
+          {
+            accuracy: Location.Accuracy.BestForNavigation,
+            timeInterval: desiredInterval,
+            distanceInterval: 0,
+          },
+          onGpsUpdate,
+        )
+          .then((newSub) => {
+            subRef.current = newSub;
+            if (oldSub) oldSub.remove();
+            restartingGpsRef.current = false;
+            justRestartedGpsRef.current = true;
+          })
+          .catch((err: Error) => {
+            addLog('error', `GPS restart failed: ${err.message}`);
+            restartingGpsRef.current = false;
+          });
+      }
     };
 
+    currentGpsIntervalRef.current = GPS.GPS_INTERVAL_MOVING;
     const sub = await Location.watchPositionAsync(
       {
         accuracy: Location.Accuracy.BestForNavigation,
@@ -254,6 +327,7 @@ export default function TrackingScreen({ user, onLogout }: TrackingScreenProps) 
     subRef.current = sub;
     addLog('info', 'GPS watcher started');
 
+    latestPingRef.current = null;
     runPingLoop(userId);
 
     await Location.startLocationUpdatesAsync(BACKGROUND_TASK, {
@@ -292,10 +366,13 @@ export default function TrackingScreen({ user, onLogout }: TrackingScreenProps) 
     await SecureStore.deleteItemAsync(APP_STATE_KEY);
 
     // 3. Reset in-memory state.
+    resetBackgroundState();
+    stationaryCountRef.current = 0;
+    justRestartedGpsRef.current = false;
     backgroundSinceRef.current = null;
-    latestRawRef.current = null;
+    latestPingRef.current = null;
     lastStationaryPingRef.current = 0;
-    lastMovingRef.current = true;
+    restartingGpsRef.current = false;
 
     // 4. Notify backend last — safe if app gets killed here, tracking is
     //    already stopped on-device.
@@ -330,6 +407,11 @@ export default function TrackingScreen({ user, onLogout }: TrackingScreenProps) 
       if (c.latitude && c.longitude) {
         setLocation({ latitude: c.latitude, longitude: c.longitude });
         setGpsAcc(c.accuracy);
+        prevRef.current = {
+          latitude: c.latitude,
+          longitude: c.longitude,
+          timestamp: loc.timestamp,
+        };
       }
 
       const wasTracking = await SecureStore.getItemAsync(TRACKING_ACTIVE_KEY);
