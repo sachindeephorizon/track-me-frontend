@@ -1,13 +1,19 @@
 import { BACKEND_URL } from '../config/constants';
-import type { PingResult, ProcessedLocation, SessionDistanceResponse } from '../types';
+import type { PingResult, RawPing, SessionDistanceResponse, SmoothedLocation } from '../types';
 
 /**
- * Send a processed location ping to the backend.
+ * Send a RAW GPS reading to the backend.
+ *
+ * The backend runs Kalman filtering, gap detection, stationary detection,
+ * and outlier rejection on its side and returns the smoothed location in
+ * the response payload. The frontend no longer does any of this locally —
+ * it just forwards raw OS readings and trusts the backend.
+ *
  * Aborts after 5s to prevent promise pile-up on the ping interval.
  */
 export const sendPing = async (
   userId: string,
-  r: ProcessedLocation,
+  raw: RawPing,
 ): Promise<PingResult> => {
   const controller = new AbortController();
   const timeout = setTimeout(() => controller.abort(), 5000);
@@ -17,11 +23,10 @@ export const sendPing = async (
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({
-        lat: r.latitude,
-        lng: r.longitude,
-        speed: r.speed,
-        accuracy: r.accuracy,
-        timestamp: r.timestamp,
+        lat: raw.lat,
+        lng: raw.lng,
+        accuracy: raw.accuracy,
+        timestamp: raw.timestamp,
       }),
       signal: controller.signal,
     });
@@ -33,7 +38,23 @@ export const sendPing = async (
     }
 
     const data = await res.json();
-    return { ok: true, status: data.filtered ? 'filtered' : 'synced' };
+    if (data.filtered) {
+      return { ok: true, status: 'filtered' };
+    }
+
+    const p = data.data;
+    const smoothed: SmoothedLocation | undefined = p
+      ? {
+          latitude: p.lat,
+          longitude: p.lng,
+          speed: typeof p.speed === 'number' ? p.speed : 0,
+          accuracy: typeof p.accuracy === 'number' ? p.accuracy : null,
+          moving: !!p.moving,
+          timestamp: raw.timestamp,
+        }
+      : undefined;
+
+    return { ok: true, status: 'synced', smoothed };
   } catch {
     return { ok: false, status: 'offline' };
   } finally {

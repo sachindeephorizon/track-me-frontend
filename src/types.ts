@@ -1,4 +1,4 @@
-/** Coordinate pair used across geo utilities */
+/** Coordinate pair */
 export interface LatLng {
   latitude: number;
   longitude: number;
@@ -9,24 +9,6 @@ export interface User {
   id: string | number;
   name: string;
   email: string;
-}
-
-/** Result of processLocation — the cleaned GPS reading */
-export interface ProcessedLocation {
-  latitude: number;
-  longitude: number;
-  speed: number;
-  accuracy: number;
-  timestamp: number;
-  distance: number;
-  moving: boolean;
-}
-
-/** Minimal previous-location reference used between GPS ticks */
-export interface PrevLocation {
-  latitude: number;
-  longitude: number;
-  timestamp: number;
 }
 
 /** Raw GPS location from expo-location */
@@ -43,10 +25,29 @@ export interface RawLocation {
   timestamp: number;
 }
 
+/** Raw GPS ping forwarded to the backend (no client-side filtering) */
+export interface RawPing {
+  lat: number;
+  lng: number;
+  accuracy: number | null;
+  timestamp: number;
+}
+
+/** Smoothed location returned by the backend after server-side Kalman */
+export interface SmoothedLocation {
+  latitude: number;
+  longitude: number;
+  speed: number;
+  accuracy: number | null;
+  moving: boolean;
+  timestamp: number;
+}
+
 /** Response shape from sendPing */
 export interface PingResult {
   ok: boolean;
   status: 'synced' | 'filtered' | 'rate_limited' | 'server_error' | 'offline' | 'error';
+  smoothed?: SmoothedLocation;
 }
 
 /** Auth API response */
